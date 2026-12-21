@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { posix } from "node:path";
 import SftpClient from "ssh2-sftp-client";
 
+const MAX_METADATA_BYTES = 1024 * 1024;
+
 export function sftpOptions(env) {
   const host = env.SFTP_HOST;
   const username = env.SFTP_USER;
@@ -68,19 +70,23 @@ export class MirrorSftp {
   }
 
   async readJson(relative) {
-    const chunks = [];
-    let size = 0;
+    let contents;
     try {
-      for await (const bytes of this.#client.createReadStream(this.#path(relative))) {
-        size += bytes.length;
-        if (size > 1024 * 1024) throw new Error("Oversized remote metadata");
-        chunks.push(bytes);
-      }
+      // SFTP's end offset is inclusive: read one extra byte to detect oversized input.
+      const stream = this.#client.createReadStream(this.#path(relative), { end: MAX_METADATA_BYTES });
+      contents = await new Promise((resolve, reject) => {
+        const chunks = [];
+        stream.on("error", reject);
+        // EOF precedes the server's close acknowledgment; disconnecting then can break the read.
+        stream.once("close", () => resolve(Buffer.concat(chunks)));
+        stream.on("data", (chunk) => chunks.push(chunk));
+      });
     } catch (error) {
       if (error.code === 2) return null;
       throw error;
     }
-    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (contents.length > MAX_METADATA_BYTES) throw new Error("Oversized remote metadata");
+    return JSON.parse(contents.toString("utf8"));
   }
 
   async rename(from, to) {

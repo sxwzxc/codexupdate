@@ -158,6 +158,7 @@ try {
   await ftp.ensureDir(CLAUDE_NAMESPACE);
   if (probeOnly) {
     await ftp.list("data");
+    await ftp.readJson(CLAUDE_CATALOG);
     log("Preflight complete: SFTP connection and metadata directory verified");
     await ftp.close();
     process.exit(0);

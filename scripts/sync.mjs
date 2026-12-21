@@ -206,6 +206,7 @@ await mkdir(work, { recursive: true });
 try {
   await preflight();
   if (probeOnly) {
+    await ftp.readJson("data/latest.json");
     log("Preflight complete");
     await ftp.close();
     process.exit(0);

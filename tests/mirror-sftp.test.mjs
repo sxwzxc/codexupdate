@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { Readable } from "node:stream";
 import test from "node:test";
+import SftpClient from "ssh2-sftp-client";
 import { MirrorSftp, sftpOptions } from "../scripts/mirror-sftp.mjs";
 
 const key = Buffer.from("test host key");
@@ -28,4 +30,42 @@ test("SFTP rejects absolute and parent paths before issuing any operation", asyn
   const remote = new MirrorSftp(sftpOptions(env));
   await assert.rejects(remote.remove("/data/latest.json"), /Unsafe relative/);
   await assert.rejects(remote.readJson("data/../../other.json"), /Unsafe relative/);
+});
+
+test("SFTP does not finish reading metadata before the remote handle closes", async (t) => {
+  let handleClosed = false;
+  const stream = new Readable({
+    autoDestroy: false,
+    emitClose: false,
+    read() {
+      this.push(Buffer.from('{"release": true}'));
+      this.push(null);
+    },
+  });
+  stream.once("end", () => setImmediate(() => {
+    handleClosed = true;
+    stream.emit("close");
+  }));
+  t.mock.method(SftpClient.prototype, "createReadStream", () => stream);
+  const remote = new MirrorSftp(sftpOptions(env));
+  assert.deepEqual(await remote.readJson("data/latest.json"), { release: true });
+  assert.equal(handleClosed, true, "the connection is now safe to close");
+});
+
+test("SFTP metadata handles missing files and surfaces close errors", async (t) => {
+  const open = t.mock.method(SftpClient.prototype, "createReadStream", () => {
+    const stream = new Readable({ read() {} });
+    setImmediate(() => stream.emit("error", Object.assign(new Error("No such file"), { code: 2 })));
+    return stream;
+  });
+  const remote = new MirrorSftp(sftpOptions(env));
+  assert.equal(await remote.readJson("data/missing.json"), null);
+
+  open.mock.mockImplementation(() => {
+    const stream = Readable.from([Buffer.from("{}")], { autoDestroy: false });
+    stream.once("end", () => setImmediate(() => stream.emit("error", new Error("Close failed"))));
+    // Match the SSH2 stream: do not emit close automatically at EOF.
+    return stream;
+  });
+  await assert.rejects(remote.readJson("data/latest.json"), /Close failed/);
 });

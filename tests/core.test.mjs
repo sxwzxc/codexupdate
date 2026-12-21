@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  ftpOptions,
   parsePackageManifest,
   contentId,
   needsFullDownload,
@@ -119,25 +118,6 @@ test("MSIX identity, architecture, OS version come from package manifest", () =>
   assert.throws(() => parsePackageManifest(xml("Other.App")));
   assert.throws(() => parsePackageManifest(xml("OpenAI.Codex", "arm64")));
 });
-test("FTP options support explicit TLS, paths, and reject credential URLs/traversal", () => {
-  const env = {
-    FTP_URL: "ftps://example.com:2121/site",
-    FTP_USER: "name",
-    FTP_PASSWORD: "secret",
-  };
-  assert.deepEqual(ftpOptions(env), {
-    host: "example.com",
-    port: 2121,
-    secure: true,
-    root: "/site",
-    user: "name",
-    password: "secret",
-  });
-  assert.throws(() => ftpOptions({ ...env, FTP_REMOTE_DIR: "/a/../b" }));
-  assert.throws(() =>
-    ftpOptions({ ...env, FTP_URL: "ftp://name:secret@example.com" }),
-  );
-});
 test("unchanged package avoids transfer, missing validators and weekly checks require it", () => {
   const now = Date.now();
   const previous = {
@@ -217,18 +197,18 @@ function cleanupFtp(namespace, id, names, failure) {
     async remove(file, ignoreErrors) {
       calls.push(["remove", file, ignoreErrors]);
       assert.equal(ignoreErrors, undefined);
-      if (failure === "delete") throw Object.assign(new Error("Permission denied"), { code: 550 });
+      if (failure === "delete") throw Object.assign(new Error("Permission denied"), { code: 3 });
       if (failure !== "silent") files = files.filter((name) => file !== `${namespace}/${id}/${name}`);
     },
     async removeEmptyDir(directory) {
       calls.push(["rmdir", directory]);
-      if (failure === "rmdir") throw Object.assign(new Error("Permission denied"), { code: 550 });
+      if (failure === "rmdir") throw Object.assign(new Error("Permission denied"), { code: 3 });
       present = false;
     },
   };
 }
 
-test("FTP cleanup verifies deletion for Codex and Claude and tolerates manual removal", async () => {
+test("Remote cleanup verifies deletion for Codex and Claude and tolerates manual removal", async () => {
   for (const [namespace, id, name] of [
     ["releases/codex-windows-x64", contentId("1.2.3.4", sha, sha), packageFileName("1.2.3.4")],
     ["releases/claude-windows-x64", claudeContentId("1.2.3", sha), claudeFileName("1.2.3")],
@@ -241,7 +221,7 @@ test("FTP cleanup verifies deletion for Codex and Claude and tolerates manual re
   }
 });
 
-test("FTP deletion errors and failed verification must not be treated as cleanup success", async () => {
+test("Remote deletion errors and failed verification must not be treated as cleanup success", async () => {
   const namespace = "releases/codex-windows-x64";
   const id = contentId("1.2.3.4", sha, sha);
   const name = packageFileName("1.2.3.4");
@@ -257,7 +237,7 @@ test("FTP deletion errors and failed verification must not be treated as cleanup
   await assert.rejects(removePublishedRelease(unavailable, namespace, id, [name]), /LIST denied/);
 });
 
-test("legacy file cleanup tolerates missing files but propagates FTP 550 permission errors", async () => {
+test("legacy file cleanup tolerates missing files but propagates SFTP permission errors", async () => {
   const namespace = "releases/codex-windows-x64";
   const id = contentId("1.2.3.4", sha, sha);
   const name = "ChatGPT-x64.msix";

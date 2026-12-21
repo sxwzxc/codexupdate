@@ -1,10 +1,9 @@
-import { Client } from "basic-ftp";
 import { mkdir, readFile, writeFile, stat } from "node:fs/promises";
-import { Readable, Writable } from "node:stream";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync, spawn } from "node:child_process";
 import path from "node:path";
-import { ftpOptions, readManifest, fileHash, needsFullDownload, removePublishedRelease } from "./core.mjs";
+import { MirrorSftp, sftpOptions } from "./mirror-sftp.mjs";
+import { readManifest, fileHash, needsFullDownload, removePublishedRelease } from "./core.mjs";
 import {
   CLAUDE_PACKAGE_SOURCE,
   CLAUDE_NAMESPACE,
@@ -22,7 +21,7 @@ import {
 const env = process.env;
 const base = (env.MIRROR_BASE_URL || "https://codex.shenxw.cn").replace(/\/$/, "");
 if (new URL(base).protocol !== "https:") throw new Error("HTTPS is required");
-const options = ftpOptions(env);
+const options = sftpOptions(env);
 const work = path.resolve(".mirror-work-claude");
 const probeOnly = process.argv.includes("--preflight");
 const id = randomUUID();
@@ -31,41 +30,18 @@ let ftp;
 const log = (m) => console.log(`[${new Date().toISOString()}] ${m}`);
 
 async function connect() {
-  ftp?.close();
-  ftp = new Client(60000);
-  await ftp.access(options);
-  await ftp.cd(options.root);
+  await ftp?.close();
+  ftp = new MirrorSftp(options);
+  await ftp.connect();
   return ftp;
 }
 async function put(relative, content) {
-  await ftp.uploadFrom(
-    Readable.from([typeof content === "string" ? Buffer.from(content) : content]),
-    relative,
-  );
+  await ftp.put(relative, content);
 }
 async function atomicJson(relative, value) {
   const temporary = `${relative}.${id}.tmp`;
   await put(temporary, JSON.stringify(value, null, 2));
   await ftp.rename(temporary, relative);
-}
-async function readRemoteJson(relative) {
-  let size = 0;
-  const chunks = [];
-  const stream = new Writable({
-    write(chunk, _e, cb) {
-      size += chunk.length;
-      if (size > 1024 * 1024) return cb(new Error("Oversized remote metadata"));
-      chunks.push(chunk);
-      cb();
-    },
-  });
-  try {
-    await ftp.downloadTo(stream, relative);
-  } catch (error) {
-    if (error.code === 550) return null;
-    throw error;
-  }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 async function response(url, init = {}) {
   const result = await fetch(url, { signal: AbortSignal.timeout(30000), ...init });
@@ -179,16 +155,16 @@ await mkdir(work, { recursive: true });
 try {
   await connect();
   await ftp.ensureDir("data");
-  await ftp.cd(options.root);
   await ftp.ensureDir(CLAUDE_NAMESPACE);
-  await ftp.cd(options.root);
   if (probeOnly) {
-    log("Preflight complete");
+    await ftp.list("data");
+    log("Preflight complete: SFTP connection and metadata directory verified");
+    await ftp.close();
     process.exit(0);
   }
-  const previousRaw = await readRemoteJson(CLAUDE_CATALOG);
+  const previousRaw = await ftp.readJson(CLAUDE_CATALOG);
   const previous = previousRaw ? validateClaudeCatalog(previousRaw, base) : null;
-  ftp.close();
+  await ftp.close();
   phase = "source-check";
   const head = await sourceHead();
   let changed = needsFullDownload(
@@ -235,24 +211,21 @@ try {
       const fileName = claudeFileName(info.version);
       const url = `${base}/${directory}/${fileName}`;
       phase = "upload";
-      await retry("FTP upload", async () => {
+      await retry("SFTP upload", async () => {
         await connect();
         await ftp.ensureDir(directory);
-        await ftp.cd(options.root);
         let last = 0;
-        ftp.trackProgress((p) => {
+        await ftp.upload(file, `${directory}/${fileName}.part`, (bytes) => {
           if (Date.now() - last > 30000) {
-            log(`Uploading: ${(p.bytesOverall / 1048576).toFixed(0)} MiB`);
+            log(`Uploading: ${(bytes / 1048576).toFixed(0)} MiB`);
             last = Date.now();
           }
         });
-        await ftp.uploadFrom(file, `${directory}/${fileName}.part`);
-        ftp.trackProgress();
         if ((await ftp.size(`${directory}/${fileName}.part`)) !== size)
-          throw new Error("FTP upload length mismatch");
+          throw new Error("SFTP upload length mismatch");
         await ftp.rename(`${directory}/${fileName}.part`, `${directory}/${fileName}`);
         await put(`${directory}/SHA256SUMS.txt`, `${sha256}  ${fileName}\n`);
-        ftp.close();
+        await ftp.close();
       });
       phase = "mirror-verification";
       await verifyRange(url, size);
@@ -342,21 +315,20 @@ try {
   }
   log(`Claude mirror published successfully: ${release.version}`);
 } catch (error) {
-  const safe = String(error.message)
-    .replaceAll(options.password, "[redacted]")
-    .replaceAll(options.user, "[user]");
-  log(`FAILED at ${phase}: ${safe}`);
-  try {
-    await connect();
-    await atomicJson(CLAUDE_STATUS, {
-      attemptedAt: new Date().toISOString(),
-      outcome: "failed",
-      phase,
-    });
-  } catch {
-    /* previous catalog remains authoritative */
+  log(`FAILED at ${phase}: ${error.message}`);
+  if (!probeOnly && phase !== "preflight") {
+    try {
+      await connect();
+      await atomicJson(CLAUDE_STATUS, {
+        attemptedAt: new Date().toISOString(),
+        outcome: "failed",
+        phase,
+      });
+    } catch {
+      /* previous catalog remains authoritative */
+    }
   }
   process.exitCode = 1;
 } finally {
-  ftp?.close();
+  await ftp?.close();
 }

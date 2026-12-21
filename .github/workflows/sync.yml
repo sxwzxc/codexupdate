@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Run the full mirror sync or only test FTP and website mapping"
+        description: "Run the full mirror sync or only test SFTP and website mapping"
         type: choice
         options: [sync, preflight, force]
         default: sync
@@ -19,7 +19,11 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 120
     env:
-      FTP_REMOTE_DIR: ${{ vars.FTP_REMOTE_DIR || '/' }}
+      SFTP_HOST: ${{ vars.SFTP_HOST }}
+      SFTP_PORT: ${{ vars.SFTP_PORT || '22' }}
+      SFTP_USER: ${{ vars.SFTP_USER }}
+      SFTP_REMOTE_DIR: ${{ vars.SFTP_REMOTE_DIR || '/' }}
+      SFTP_HOST_FINGERPRINT: ${{ vars.SFTP_HOST_FINGERPRINT }}
       MIRROR_BASE_URL: https://codex.shenxw.cn
       SITE_BASE_URL: https://codex.sxwzxc.cn
       SYNC_MODE: ${{ inputs.mode || 'sync' }}
@@ -34,9 +38,7 @@ jobs:
       - name: Synchronize signed official package
         shell: pwsh
         env:
-          FTP_URL: ${{ secrets.FTP_URL }}
-          FTP_USER: ${{ secrets.FTP_USER }}
-          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          SFTP_PRIVATE_KEY: ${{ secrets.SFTP_PRIVATE_KEY }}
         run: |
           if ($env:SYNC_MODE -eq 'preflight') { node scripts/sync.mjs --preflight }
           elseif ($env:SYNC_MODE -eq 'force') { node scripts/sync.mjs --force }
@@ -46,9 +48,7 @@ jobs:
         if: always()
         shell: pwsh
         env:
-          FTP_URL: ${{ secrets.FTP_URL }}
-          FTP_USER: ${{ secrets.FTP_USER }}
-          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          SFTP_PRIVATE_KEY: ${{ secrets.SFTP_PRIVATE_KEY }}
         run: |
           if ($env:SYNC_MODE -eq 'preflight') { node scripts/sync-claude.mjs --preflight }
           elseif ($env:SYNC_MODE -eq 'force') { node scripts/sync-claude.mjs --force }

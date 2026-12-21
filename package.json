@@ -30,11 +30,11 @@
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "basic-ftp": "^6.2.3",
     "cheerio": "^1.2.0",
     "eslint": "^9",
     "eslint-config-next": "15.5.28",
     "fast-xml-parser": "^5.0.0",
+    "ssh2-sftp-client": "13.0.1",
     "tailwindcss": "^4",
     "typescript": "^5",
     "yauzl": "^3.2.0"

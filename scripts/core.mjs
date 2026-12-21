@@ -41,27 +41,6 @@ export function validateLicense(bytes) {
   return bytes;
 }
 
-export function ftpOptions(env) {
-  if (!env.FTP_URL || !env.FTP_USER || !env.FTP_PASSWORD)
-    throw new Error("Missing FTP configuration");
-  const url = new URL(
-    env.FTP_URL.includes("://") ? env.FTP_URL : `ftp://${env.FTP_URL}`,
-  );
-  if (!["ftp:", "ftps:"].includes(url.protocol) || url.username || url.password)
-    throw new Error("Invalid FTP_URL");
-  const root = env.FTP_REMOTE_DIR || decodeURIComponent(url.pathname) || "/";
-  if (root.split("/").includes("..") || /[\r\n\0]/.test(root))
-    throw new Error("Unsafe FTP directory");
-  return {
-    host: url.hostname,
-    port: Number(url.port || 21),
-    user: env.FTP_USER,
-    password: env.FTP_PASSWORD,
-    secure: url.protocol === "ftps:",
-    root,
-  };
-}
-
 export function parsePackageManifest(xml) {
   const document = new XMLParser({
     ignoreAttributes: false,

@@ -1,16 +1,14 @@
-import { Client } from "basic-ftp";
 import { mkdir, readFile, writeFile, stat } from "node:fs/promises";
-import { Readable, Writable } from "node:stream";
 import { createHash, randomUUID } from "node:crypto";
 import { spawnSync, spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import path from "node:path";
+import { MirrorSftp, sftpOptions } from "./mirror-sftp.mjs";
 import {
   PACKAGE_SOURCE,
   LICENSE_SOURCE,
   NOTES_SOURCE,
   NAMESPACE,
-  ftpOptions,
   readManifest,
   fileHash,
   contentId,
@@ -36,7 +34,7 @@ const site = (env.SITE_BASE_URL || "https://codex.sxwzxc.cn").replace(
 );
 if (new URL(base).protocol !== "https:" || new URL(site).protocol !== "https:")
   throw new Error("HTTPS is required");
-const options = ftpOptions(env);
+const options = sftpOptions(env);
 const work = path.resolve(".mirror-work");
 const probeOnly = process.argv.includes("--preflight");
 const id = randomUUID();
@@ -46,44 +44,18 @@ const log = (message) =>
   console.log(`[${new Date().toISOString()}] ${message}`);
 
 async function connect() {
-  ftp?.close();
-  ftp = new Client(60000);
-  await ftp.access(options);
-  await ftp.cd(options.root);
+  await ftp?.close();
+  ftp = new MirrorSftp(options);
+  await ftp.connect();
   return ftp;
 }
 async function put(relative, content) {
-  await ftp.uploadFrom(
-    Readable.from([
-      typeof content === "string" ? Buffer.from(content) : content,
-    ]),
-    relative,
-  );
+  await ftp.put(relative, content);
 }
 async function atomicJson(relative, value) {
   const temporary = `${relative}.${id}.tmp`;
   await put(temporary, JSON.stringify(value, null, 2));
   await ftp.rename(temporary, relative);
-}
-async function readRemoteJson(relative) {
-  let size = 0;
-  const chunks = [];
-  const stream = new Writable({
-    write(chunk, encoding, callback) {
-      size += chunk.length;
-      if (size > 1024 * 1024)
-        return callback(new Error("Oversized remote metadata"));
-      chunks.push(chunk);
-      callback();
-    },
-  });
-  try {
-    await ftp.downloadTo(stream, relative);
-  } catch (error) {
-    if (error.code === 550) return null;
-    throw error;
-  }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
 }
 async function response(url, init = {}) {
   const result = await fetch(url, {
@@ -104,16 +76,14 @@ async function preflight() {
     await ftp.rename(`${name}.new`, name);
     const result = await response(`${base}/${name}?check=${id}`);
     if ((await result.text()) !== marker)
-      throw new Error("FTP directory does not match the mirror website");
-    log("FTP upload, replacement rename, and HTTPS website mapping verified");
+      throw new Error("SFTP directory does not match the mirror website");
+    log("SFTP upload, atomic replacement, and HTTPS website mapping verified");
   } finally {
     await ftp.remove(name, true).catch(() => {});
     await ftp.remove(`${name}.new`, true).catch(() => {});
   }
   await ftp.ensureDir("data");
-  await ftp.cd(options.root);
   await ftp.ensureDir(NAMESPACE);
-  await ftp.cd(options.root);
 }
 async function retry(label, action) {
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -237,12 +207,12 @@ try {
   await preflight();
   if (probeOnly) {
     log("Preflight complete");
-    ftp.close();
+    await ftp.close();
     process.exit(0);
   }
-  const previousRaw = await readRemoteJson("data/latest.json");
+  const previousRaw = await ftp.readJson("data/latest.json");
   const previous = previousRaw ? validateCatalog(previousRaw, base) : null;
-  ftp.close();
+  await ftp.close();
   phase = "source-check";
   const head = await response(PACKAGE_SOURCE, { method: "HEAD" });
   let changed = needsFullDownload(
@@ -310,23 +280,20 @@ try {
       const fileName = packageFileName(info.version);
       const url = `${base}/${directory}/${fileName}`;
       phase = "upload";
-      await retry("FTP upload", async () => {
+      await retry("SFTP upload", async () => {
         await connect();
         await ftp.ensureDir(directory);
-        await ftp.cd(options.root);
         let lastProgress = 0;
-        ftp.trackProgress((progress) => {
+        await ftp.upload(file, `${directory}/${fileName}.part`, (bytes) => {
           if (Date.now() - lastProgress > 30000) {
             log(
-              `Uploading: ${(progress.bytesOverall / 1048576).toFixed(0)} MiB`,
+              `Uploading: ${(bytes / 1048576).toFixed(0)} MiB`,
             );
             lastProgress = Date.now();
           }
         });
-        await ftp.uploadFrom(file, `${directory}/${fileName}.part`);
-        ftp.trackProgress();
         if ((await ftp.size(`${directory}/${fileName}.part`)) !== size)
-          throw new Error("FTP upload length mismatch");
+          throw new Error("SFTP upload length mismatch");
         await ftp.rename(
           `${directory}/${fileName}.part`,
           `${directory}/${fileName}`,
@@ -336,7 +303,7 @@ try {
           `${directory}/SHA256SUMS.txt`,
           `${sha256}  ${fileName}\n${licenseSha}  ChatGPT-License.xml\n`,
         );
-        ftp.close();
+        await ftp.close();
       });
       phase = "mirror-verification";
       await verifyRange(url, size);
@@ -439,13 +406,13 @@ try {
   phase = "cleanup";
   const cleanup = planCodexCleanup(catalog);
   if (cleanup.waitMs > 0) {
-    log(`Waiting ${Math.ceil(cleanup.waitMs / 1000)}s for cached download links before FTP cleanup`);
-    ftp.close();
+    log(`Waiting ${Math.ceil(cleanup.waitMs / 1000)}s for cached download links before SFTP cleanup`);
+    await ftp.close();
     await sleep(cleanup.waitMs);
     await connect();
-    const published = await readRemoteJson("data/latest.json");
+    const published = await ftp.readJson("data/latest.json");
     if (published?.checkedAt !== catalog.checkedAt || published.release?.id !== release.id)
-      throw new Error("Published catalog changed while waiting; skipped FTP cleanup");
+      throw new Error("Published catalog changed while waiting; skipped SFTP cleanup");
   }
   for (const old of cleanup.releases) {
     // Remove only names emitted by this publisher, never arbitrary remote trees.
@@ -487,21 +454,20 @@ try {
   });
   log(`Mirror published successfully: ${base} · ${release.version}`);
 } catch (error) {
-  const safeMessage = String(error.message)
-    .replaceAll(options.password, "[redacted]")
-    .replaceAll(options.user, "[user]");
-  log(`FAILED at ${phase}: ${safeMessage}`);
-  try {
-    await connect();
-    await atomicJson("data/status.json", {
-      attemptedAt: new Date().toISOString(),
-      outcome: "failed",
-      phase,
-    });
-  } catch {
-    /* The previous catalog remains authoritative when FTP is unavailable. */
+  log(`FAILED at ${phase}: ${error.message}`);
+  if (!probeOnly && phase !== "preflight") {
+    try {
+      await connect();
+      await atomicJson("data/status.json", {
+        attemptedAt: new Date().toISOString(),
+        outcome: "failed",
+        phase,
+      });
+    } catch {
+      /* The previous catalog remains authoritative when SFTP is unavailable. */
+    }
   }
   process.exitCode = 1;
 } finally {
-  ftp?.close();
+  await ftp?.close();
 }

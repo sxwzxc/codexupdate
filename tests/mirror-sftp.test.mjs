@@ -69,3 +69,20 @@ test("SFTP metadata handles missing files and surfaces close errors", async (t) 
   });
   await assert.rejects(remote.readJson("data/latest.json"), /Close failed/);
 });
+
+test("SFTP cleanup recognizes regular files without treating links as files", async (t) => {
+  t.mock.method(SftpClient.prototype, "list", async (_path, filter) => {
+    const entries = [
+      { name: ".", type: "d" }, { name: "..", type: "d" },
+      { name: "release", type: "d" }, { name: "checksums.txt", type: "-" },
+      { name: "link", type: "l" },
+    ];
+    return filter ? entries.filter(filter) : entries;
+  });
+  const remote = new MirrorSftp(sftpOptions(env));
+  assert.deepEqual(await remote.list("releases"), [
+    { name: "release", isDirectory: true, isFile: false },
+    { name: "checksums.txt", isDirectory: false, isFile: true },
+    { name: "link", isDirectory: false, isFile: false },
+  ]);
+});

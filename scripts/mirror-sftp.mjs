@@ -103,9 +103,11 @@ export class MirrorSftp {
   }
 
   async list(directory) {
-    return (await this.#client.list(this.#path(directory))).map(({ name, type }) => ({
+    const entries = await this.#client.list(this.#path(directory), ({ name }) => name !== "." && name !== "..");
+    return entries.map(({ name, type }) => ({
       name,
       isDirectory: type === "d",
+      isFile: type === "-",
     }));
   }
 
